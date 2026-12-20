@@ -1,0 +1,8 @@
+[package]
+name = "metallium-camera"
+version = "0.1.0"
+edition = "2021"
+description = "Camera stack for MetalliumOS: pixel formats, frames, the sensor and capture interfaces drivers implement, and software image steps"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
