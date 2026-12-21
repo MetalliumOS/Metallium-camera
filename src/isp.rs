@@ -345,29 +345,10 @@ pub fn develop(packed: &[u8], width: usize, height: usize, p: &Params, out: &mut
     if width == 0 || height == 0 || width % 4 != 0 || packed.len() < width / 4 * 5 * height || out.len() < width * 4 * height {
         return false;
     }
-    let stride = width / 4 * 5;
-    let px = |x: isize, y: isize| pixel(packed, stride, width, height, x, y).saturating_sub(p.black) as u32;
     for y in 0..height {
         for x in 0..width {
-            let (xi, yi) = (x as isize, y as isize);
-            let here = colour(p.bayer, x, y);
-            // the three channels at this site: the own colour as it is, the others from the neighbours
-            let cross = (px(xi - 1, yi) + px(xi + 1, yi) + px(xi, yi - 1) + px(xi, yi + 1)) / 4;
-            let diag = (px(xi - 1, yi - 1) + px(xi + 1, yi - 1) + px(xi - 1, yi + 1) + px(xi + 1, yi + 1)) / 4;
-            let horiz = (px(xi - 1, yi) + px(xi + 1, yi)) / 2;
-            let vert = (px(xi, yi - 1) + px(xi, yi + 1)) / 2;
-            let me = px(xi, yi);
-            let (r, g, b) = match here {
-                0 => (me, cross, diag),
-                2 => (diag, cross, me),
-                _ => {
-                    // a green site: red and blue are the horizontal and vertical neighbours, which way round depends on the row's colours
-                    if colour(p.bayer, x + 1, y) == 0 { (horiz, me, vert) } else { (vert, me, horiz) }
-                }
-            };
+            let (r, g, b) = developed_site(packed, width, height, p, x, y);
             let at = (y * width + x) * 4;
-            let shade = p.shading.gains(((2 * x + 1) * 4096 / width) as i32 - 4096, ((2 * y + 1) * 4096 / height) as i32 - 4096);
-            let (r, g, b) = finish(r, g, b, shade, p);
             out[at] = b;
             out[at + 1] = g;
             out[at + 2] = r;
@@ -375,6 +356,46 @@ pub fn develop(packed: &[u8], width: usize, height: usize, p: &Params, out: &mut
         }
     }
     true
+}
+
+/// The picture's columns `x0..x1`, developed as `develop` does and turned a quarter turn clockwise at once: for each column `x`, `height` pixels `0x00RRGGBB` go to `out[(x - x0) * height ..]`,
+/// bottom of the column first (so the result is `height` pixels wide and `x1 - x0` rows high, the rows of the turned picture from row `x0`). For pictures too big to develop whole.
+/// Returns false if the buffer is too small or the size unusable.
+pub fn develop_columns_turned(packed: &[u8], width: usize, height: usize, p: &Params, x0: usize, x1: usize, out: &mut [u32]) -> bool {
+    if width == 0 || height == 0 || width % 4 != 0 || packed.len() < width / 4 * 5 * height || x0 >= x1 || x1 > width || out.len() < (x1 - x0) * height {
+        return false;
+    }
+    for x in x0..x1 {
+        for y in 0..height {
+            let (r, g, b) = developed_site(packed, width, height, p, x, y);
+            out[(x - x0) * height + (height - 1 - y)] = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+        }
+    }
+    true
+}
+
+/// One site of the picture developed: the three channels (0..=255) of the pixel at `x`, `y` (the interpolation, shading, gains, colour matrix and tone curve of `develop`).
+fn developed_site(packed: &[u8], width: usize, height: usize, p: &Params, x: usize, y: usize) -> (u8, u8, u8) {
+    let stride = width / 4 * 5;
+    let px = |x: isize, y: isize| pixel(packed, stride, width, height, x, y).saturating_sub(p.black) as u32;
+    let (xi, yi) = (x as isize, y as isize);
+    let here = colour(p.bayer, x, y);
+    // the three channels at this site: the own colour as it is, the others from the neighbours
+    let cross = (px(xi - 1, yi) + px(xi + 1, yi) + px(xi, yi - 1) + px(xi, yi + 1)) / 4;
+    let diag = (px(xi - 1, yi - 1) + px(xi + 1, yi - 1) + px(xi - 1, yi + 1) + px(xi + 1, yi + 1)) / 4;
+    let horiz = (px(xi - 1, yi) + px(xi + 1, yi)) / 2;
+    let vert = (px(xi, yi - 1) + px(xi, yi + 1)) / 2;
+    let me = px(xi, yi);
+    let (r, g, b) = match here {
+        0 => (me, cross, diag),
+        2 => (diag, cross, me),
+        _ => {
+            // a green site: red and blue are the horizontal and vertical neighbours, which way round depends on the row's colours
+            if colour(p.bayer, x + 1, y) == 0 { (horiz, me, vert) } else { (vert, me, horiz) }
+        }
+    };
+    let shade = p.shading.gains(((2 * x + 1) * 4096 / width) as i32 - 4096, ((2 * y + 1) * 4096 / height) as i32 - 4096);
+    finish(r, g, b, shade, p)
 }
 
 /// A small picture for a viewfinder, straight from the Bayer quads: every `step`-th 2x2 quad of the frame (so `step` 1 is half size, 2 is a quarter) becomes one pixel, `0x00RRGGBB`,
@@ -583,6 +604,34 @@ mod tests {
         assert!(spread(&px, 1, 6) < before, "flat patch should get smoother");
         // the edge between 40 and 200 survives
         assert!(px[4 * w + 6] & 0xFF < 60 && px[4 * w + 9] & 0xFF > 180, "{} {}", px[4 * w + 6] & 0xFF, px[4 * w + 9] & 0xFF);
+    }
+
+    #[test]
+    fn turned_columns_match_the_whole_picture() {
+        let (w, h) = (16usize, 8usize);
+        let mut packed = std::vec![0u8; w / 4 * 5 * h];
+        let mut seed = 99u32;
+        for b in packed.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (seed >> 24) as u8;
+        }
+        let p = Params { bayer: Bayer::Rggb, black: 64, gains: Gains::UNITY, ccm: Ccm::IMX519, tone: Tone::Imx519, shading: Shading::imx519_720p(4500) };
+        let mut whole = std::vec![0u8; w * 4 * h];
+        assert!(develop(&packed, w, h, &p, &mut whole));
+        // the turned picture is h wide and w high; take it in two bands
+        let mut turned = std::vec![0u32; w * h];
+        let mut band = std::vec![0u32; 11 * h];
+        for (x0, x1) in [(0, 5), (5, 16)] {
+            assert!(develop_columns_turned(&packed, w, h, &p, x0, x1, &mut band));
+            turned[x0 * h..x1 * h].copy_from_slice(&band[..(x1 - x0) * h]);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) * 4;
+                let want = (whole[at + 2] as u32) << 16 | (whole[at + 1] as u32) << 8 | whole[at] as u32;
+                assert_eq!(turned[x * h + (h - 1 - y)], want, "x {x} y {y}");
+            }
+        }
     }
 
     #[test]
