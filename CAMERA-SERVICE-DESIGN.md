@@ -1,6 +1,14 @@
-# Camera service: how an app gets frames (proposal)
+# Camera service: how an app gets frames
 
-Status: **proposal, nothing built**. The hardware side works on the test pattern (Metallium-fajita `CAMERA-DMA-DESIGN.md`, stages 0-4); the software image steps are in `src/isp.rs` (host-tested).
+**Status (2026-12-21): built, the "direct" variant.** The camera service is the driver task `camerad` itself (Metallium-fajita, `camerad.rs`): programs with `permission = camera` call its endpoint
+(`EP_CAMERA`, slot 12 of the program) and map the capture pool read-only (slot 13). One program streams at a time; the hardware comes up at the first `OPEN` and goes off at `CLOSE`.
+The kernel carries the permission as a spawn flag (`FLAG_CAMERA`, right `R_SPAWN_CAMERA`) that the session manager passes on; the SDK side is `ctx.media().camera()` (Metallium-kernel `programs/src/media.rs`).
+Frames are raw packed RAW10, 720x1280 (900 bytes a row), in three buffers of the pool; today they come from the CSID's test pattern because the sensor link does not deliver packets yet
+(see Metallium-fajita `HARDWARE-NOTES.md`, stages 3a-3f). Apps use this library's `develop_quads` (viewfinder) and `develop` (photo). Photos are kept in the user's shared media folder
+(`permission = media`: `/data/media`, the same folder for Camera and Gallery). The text below is the original proposal; where it describes a separate service program, the direct variant replaced it.
+
+
+Original status line (superseded by the paragraph above): **proposal, nothing built**. The hardware side works on the test pattern (Metallium-fajita `CAMERA-DMA-DESIGN.md`, stages 0-4); the software image steps are in `src/isp.rs` (host-tested).
 
 ## Who does what
 
