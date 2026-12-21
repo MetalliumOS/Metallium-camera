@@ -13,6 +13,29 @@ pub struct Gains {
 
 impl Gains {
     pub const UNITY: Gains = Gains { red: 256, green: 256, blue: 256 };
+
+    /// The red and blue gains (Q8, against green) of a grey surface under the lights a camera meets, 2890 K to 7900 K, from the Raspberry Pi tuning of the IMX519 (its colour temperature curve,
+    /// BSD licence): red 1.365 / blue 2.678, 1.606 / 2.100, 1.920 / 1.717, 2.239 / 1.499, 2.592 / 1.349.
+    pub const LOCUS: [(i64, i64); 5] = [(349, 686), (411, 538), (491, 440), (573, 384), (664, 345)];
+
+    /// The point on that line nearest to the red and blue gains a measurement asked for. A grey-world white balance in a dark or one-coloured scene asks for gains no light can need (red below 1, blue
+    /// near 4 were seen in the dark); keeping them on the line of real lights keeps the cast natural.
+    pub fn on_locus(red: u32, blue: u32) -> (u32, u32) {
+        let (px, py) = (red as i64, blue as i64);
+        let mut best = (i64::MAX, Self::LOCUS[0]);
+        for w in Self::LOCUS.windows(2) {
+            let ((ax, ay), (bx, by)) = (w[0], w[1]);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            let t = (((px - ax) * dx + (py - ay) * dy) * 1024 / len2).clamp(0, 1024);
+            let (qx, qy) = (ax + dx * t / 1024, ay + dy * t / 1024);
+            let d = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+            if d < best.0 {
+                best = (d, (qx, qy));
+            }
+        }
+        (best.1 .0 as u32, best.1 .1 as u32)
+    }
 }
 
 /// A colour correction matrix (Q8, rows red, green, blue of the output, columns red, green, blue of the white-balanced sensor value). Rows sum to 256 so grey stays grey.
@@ -255,6 +278,45 @@ fn finish(r: u32, g: u32, b: u32, shade: [i32; 3], p: &Params) -> (u8, u8, u8) {
     }
 }
 
+/// Edge-preserving spatial noise reduction of a `width` x `height` picture of `0x00RRGGBB` pixels, in place. Each pixel becomes the mean of the pixels of its 3x3 neighbourhood whose brightness is
+/// within `threshold` (0 to 255; `scratch` is room for three rows of it) of its own, itself included, so a flat patch is smoothed and an edge stays an edge. `threshold` wants to be about the noise: bigger for a picture made with more gain.
+pub fn denoise(pixels: &mut [u32], scratch: &mut [u32], width: usize, height: usize, threshold: u32) {
+    if width < 3 || height < 3 || pixels.len() < width * height || scratch.len() < 3 * width {
+        return;
+    }
+    let luma = |p: u32| ((p >> 16 & 0xFF) * 77 + (p >> 8 & 0xFF) * 151 + (p & 0xFF) * 28) >> 8;
+    // three rows of the original pixels, in a ring: the row above, this row and the row below, so that smoothing in place does not feed on its own output
+    let (a, rest) = scratch.split_at_mut(width);
+    let (b, c) = rest.split_at_mut(width);
+    let mut rows: [&mut [u32]; 3] = [a, b, &mut c[..width]];
+    rows[0].copy_from_slice(&pixels[..width]);
+    rows[1].copy_from_slice(&pixels[width..2 * width]);
+    for y in 1..height - 1 {
+        rows[2].copy_from_slice(&pixels[(y + 1) * width..(y + 2) * width]);
+        for x in 1..width - 1 {
+            let cpx = rows[1][x];
+            let lc = luma(cpx) as i32;
+            let (mut r, mut g, mut bl, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for row in rows.iter() {
+                for q in &row[x - 1..x + 2] {
+                    if (luma(*q) as i32 - lc).unsigned_abs() <= threshold {
+                        r += q >> 16 & 0xFF;
+                        g += q >> 8 & 0xFF;
+                        bl += q & 0xFF;
+                        n += 1;
+                    }
+                }
+            }
+            // (n is at least 1: the pixel itself)
+            pixels[y * width + x] = (r / n) << 16 | (g / n) << 8 | bl / n;
+        }
+        // the ring turns: this row's original becomes the row above
+        let [r0, r1, r2] = &mut rows;
+        core::mem::swap(r0, r1);
+        core::mem::swap(r1, r2);
+    }
+}
+
 /// Gray-world white balance: gains that bring the average red and blue to the average green, from a sample of the frame (every third row and column, which visits all four positions of the filter).
 pub fn auto_gains(packed: &[u8], width: usize, height: usize, bayer: Bayer, black: u16) -> Gains {
     let stride = width / 4 * 5;
@@ -483,6 +545,44 @@ mod tests {
             assert!(side.iter().all(|&g| g > 4096 && g < corner[0].max(corner[1]).max(corner[2])));
         }
         assert_eq!(Shading::NONE.gains(4096, -4096), [4096; 3]);
+    }
+
+    #[test]
+    fn white_balance_stays_on_real_lights() {
+        // the dark-scene result that was seen: red 0.78, blue 3.8
+        let (r, b) = Gains::on_locus(200, 970);
+        assert!((349..=664).contains(&r) && (345..=686).contains(&b), "{r} {b}");
+        // a point on the line stays
+        assert_eq!(Gains::on_locus(491, 440), (491, 440));
+        // far outside is pulled to the ends
+        assert_eq!(Gains::on_locus(2000, 100), (664, 345));
+    }
+
+    #[test]
+    fn denoise_smooths_flat_and_keeps_edges() {
+        let (w, h) = (16usize, 8usize);
+        // left half dark with noise, right half bright with noise
+        let mut px = std::vec![0u32; w * h];
+        let mut seed = 12345u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (seed >> 28) as i32 - 8; // -8..7
+                let base = if x < w / 2 { 40 } else { 200 };
+                let v = (base + n) as u32;
+                px[y * w + x] = v << 16 | v << 8 | v;
+            }
+        }
+        let spread = |p: &[u32], x0: usize, x1: usize| {
+            let v: std::vec::Vec<u32> = (2..h - 2).flat_map(|y| (x0..x1).map(move |x| (y, x))).map(|(y, x)| p[y * w + x] & 0xFF).collect();
+            v.iter().max().unwrap() - v.iter().min().unwrap()
+        };
+        let before = spread(&px, 1, 6);
+        let mut scratch = std::vec![0u32; 3 * w];
+        denoise(&mut px, &mut scratch, w, h, 24);
+        assert!(spread(&px, 1, 6) < before, "flat patch should get smoother");
+        // the edge between 40 and 200 survives
+        assert!(px[4 * w + 6] & 0xFF < 60 && px[4 * w + 9] & 0xFF > 180, "{} {}", px[4 * w + 6] & 0xFF, px[4 * w + 9] & 0xFF);
     }
 
     #[test]
