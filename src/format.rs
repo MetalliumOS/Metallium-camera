@@ -12,6 +12,9 @@ pub enum Bayer {
 pub enum PixelFormat {
     /// Raw sensor data, 10 bits per pixel packed in 16-bit little-endian words (the low bits used).
     Raw10(Bayer),
+    /// Raw sensor data as the MIPI CSI-2 receiver writes it: 10 bits per pixel, four pixels in five bytes (the top eight bits of each pixel, then one byte holding the four pairs of low bits,
+    /// pixel 0 in bits 1:0). The width must be a multiple of four.
+    Raw10Packed(Bayer),
     /// 8 bits per pixel, luminance only.
     Gray8,
     /// 4 bytes per pixel: blue, green, red, alpha.
@@ -23,6 +26,7 @@ impl PixelFormat {
     pub const fn row_bytes(&self, width: u32) -> usize {
         match self {
             PixelFormat::Raw10(_) => width as usize * 2,
+            PixelFormat::Raw10Packed(_) => width as usize / 4 * 5,
             PixelFormat::Gray8 => width as usize,
             PixelFormat::Bgra8 => width as usize * 4,
         }
