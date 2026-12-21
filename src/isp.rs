@@ -134,6 +134,37 @@ pub fn develop(packed: &[u8], width: usize, height: usize, p: &Params, out: &mut
     true
 }
 
+/// A small picture for a viewfinder, straight from the Bayer quads: every `step`-th 2x2 quad of the frame (so `step` 1 is half size, 2 is a quarter) becomes one pixel, `0x00RRGGBB`,
+/// from the quad's red, the mean of its greens and its blue, with black level, gains and the gamma curve. No interpolation, so it is cheap enough for every frame. Returns the picture's
+/// width and height, or `None` if a buffer is too small or the size is unusable.
+pub fn develop_quads(packed: &[u8], width: usize, height: usize, p: &Params, step: usize, out: &mut [u32]) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 || width % 4 != 0 || height % 2 != 0 || step == 0 || packed.len() < width / 4 * 5 * height {
+        return None;
+    }
+    let (ow, oh) = (width / 2 / step, height / 2 / step);
+    if ow == 0 || oh == 0 || out.len() < ow * oh {
+        return None;
+    }
+    let stride = width / 4 * 5;
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let (x0, y0) = (ox * step * 2, oy * step * 2);
+            let (mut sum, mut n) = ([0u32; 3], [0u32; 3]);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let c = colour(p.bayer, x0 + dx, y0 + dy) as usize;
+                sum[c] += pixel(packed, stride, width, height, (x0 + dx) as isize, (y0 + dy) as isize).saturating_sub(p.black) as u32;
+                n[c] += 1;
+            }
+            let mean = |c: usize| if n[c] == 0 { 0 } else { sum[c] / n[c] };
+            let r = to_8bit(mean(0) * p.gains.red / 256) as u32;
+            let g = to_8bit(mean(1) * p.gains.green / 256) as u32;
+            let b = to_8bit(mean(2) * p.gains.blue / 256) as u32;
+            out[oy * ow + ox] = r << 16 | g << 8 | b;
+        }
+    }
+    Some((ow, oh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +247,18 @@ mod tests {
         let mut small = [0u8; 8];
         assert!(!develop(&packed, 8, 8, &Params { bayer: Bayer::Rggb, black: 0, gains: Gains::UNITY }, &mut small));
         assert!(!develop(&packed, 6, 8, &Params { bayer: Bayer::Rggb, black: 0, gains: Gains::UNITY }, &mut out));
+    }
+
+    #[test]
+    fn quads_make_a_small_picture() {
+        let packed = flat(32, 16, Bayer::Rggb, 800, 400, 100);
+        let mut out = [0u32; 8 * 4];
+        let p = Params { bayer: Bayer::Rggb, black: 0, gains: Gains::UNITY };
+        assert_eq!(develop_quads(&packed, 32, 16, &p, 2, &mut out), Some((8, 4)));
+        let want = (to_8bit(800) as u32) << 16 | (to_8bit(400) as u32) << 8 | to_8bit(100) as u32;
+        assert!(out.iter().all(|&px| px == want));
+        assert_eq!(develop_quads(&packed, 32, 16, &p, 1, &mut out), None, "16 x 8 does not fit in 8 x 4");
+        assert_eq!(develop_quads(&packed, 30, 16, &p, 2, &mut out), None);
     }
 
     #[test]
