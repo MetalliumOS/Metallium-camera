@@ -374,6 +374,98 @@ pub fn develop_columns_turned(packed: &[u8], width: usize, height: usize, p: &Pa
     true
 }
 
+/// The scratch room [`develop_band_turned`] needs for a band of `columns` source columns of a frame `height` rows high: the unpacked columns with a one-pixel border each side (u16 values).
+pub fn band_plane_len(columns: usize, height: usize) -> usize {
+    (columns + 2) * (height + 2)
+}
+
+/// [`develop_columns_turned`] made quick, with the same output bit for bit: the band's pixels are unpacked once into `plane` (`band_plane_len(x1 - x0, height)` values, black level already taken
+/// off), so the demosaic reads plain values instead of unpacking and mirroring nine neighbours for every pixel, and the lens shading's polynomial is split into the part that depends on the column,
+/// the part that depends on the row (`rows`, `height` entries) and the one cross term, instead of being worked out whole for every pixel.
+pub fn develop_band_turned(packed: &[u8], width: usize, height: usize, p: &Params, x0: usize, x1: usize, plane: &mut [u16], rows: &mut [[i32; 4]], out: &mut [u32]) -> bool {
+    if width == 0 || height == 0 || width % 4 != 0 || packed.len() < width / 4 * 5 * height || x0 >= x1 || x1 > width || out.len() < (x1 - x0) * height {
+        return false;
+    }
+    let bw = x1 - x0;
+    let ph = height + 2;
+    if plane.len() < (bw + 2) * ph || rows.len() < height {
+        return false;
+    }
+    let stride = width / 4 * 5;
+    // the columns x0 - 1 ..= x1 (mirrored at the frame's edges), each with a row of border above and below
+    for c in 0..bw + 2 {
+        let xr = reflect(x0 as isize + c as isize - 1, width);
+        let (gx, k) = (xr / 4 * 5, xr % 4);
+        let shift = 2 * k;
+        for (i, slot) in plane[c * ph..(c + 1) * ph].iter_mut().enumerate() {
+            let y = reflect(i as isize - 1, height);
+            let g = y * stride + gx;
+            let v = (packed[g + k] as u16) << 2 | (packed[g + 4] as u16 >> shift) & 3;
+            *slot = v.saturating_sub(p.black);
+        }
+    }
+    // the shading's row terms: for each channel `k2 y2 + k3 y4`, and y2 itself for the cross term
+    let sh = &p.shading;
+    for (y, row) in rows[..height].iter_mut().enumerate() {
+        if sh.half_w == 0 {
+            *row = [0; 4];
+            continue;
+        }
+        let fy = ((2 * y + 1) * 4096 / height) as i32 - 4096;
+        let yy = fy * sh.half_h >> 12;
+        let y2 = yy * yy >> 12;
+        let y4 = y2 * y2 >> 12;
+        for c in 0..3 {
+            row[c] = sh.coef[c][2] * y2 + sh.coef[c][3] * y4;
+        }
+        row[3] = y2;
+    }
+    for x in x0..x1 {
+        let cx = x - x0 + 1;
+        let (x2, x4) = if sh.half_w == 0 {
+            (0, 0)
+        } else {
+            let fx = ((2 * x + 1) * 4096 / width) as i32 - 4096;
+            let xx = fx * sh.half_w >> 12;
+            let x2 = xx * xx >> 12;
+            (x2, x2 * x2 >> 12)
+        };
+        let colterm = [sh.coef[0][0] * x2 + sh.coef[0][1] * x4, sh.coef[1][0] * x2 + sh.coef[1][1] * x4, sh.coef[2][0] * x2 + sh.coef[2][1] * x4];
+        let here = [colour(p.bayer, x, 0), colour(p.bayer, x, 1)];
+        let red_next = [colour(p.bayer, x + 1, 0) == 0, colour(p.bayer, x + 1, 1) == 0];
+        let (left, mid, right) = (&plane[(cx - 1) * ph..cx * ph], &plane[cx * ph..(cx + 1) * ph], &plane[(cx + 1) * ph..(cx + 2) * ph]);
+        let col_out = &mut out[(x - x0) * height..(x - x0 + 1) * height];
+        for y in 0..height {
+            let i = y + 1;
+            let (me, up, dn) = (mid[i] as u32, mid[i - 1] as u32, mid[i + 1] as u32);
+            let (l, r) = (left[i] as u32, right[i] as u32);
+            let par = y & 1;
+            let (rr, gg, bb) = match here[par] {
+                0 => (me, (l + r + up + dn) / 4, (left[i - 1] as u32 + left[i + 1] as u32 + right[i - 1] as u32 + right[i + 1] as u32) / 4),
+                2 => ((left[i - 1] as u32 + left[i + 1] as u32 + right[i - 1] as u32 + right[i + 1] as u32) / 4, (l + r + up + dn) / 4, me),
+                _ => {
+                    let (horiz, vert) = ((l + r) / 2, (up + dn) / 2);
+                    if red_next[par] { (horiz, me, vert) } else { (vert, me, horiz) }
+                }
+            };
+            let shade = if sh.half_w == 0 {
+                [4096; 3]
+            } else {
+                let row = &rows[y];
+                let xy = x2 * row[3] >> 12;
+                [
+                    4096 + ((colterm[0] + row[0] + sh.coef[0][4] * xy) >> 12),
+                    4096 + ((colterm[1] + row[1] + sh.coef[1][4] * xy) >> 12),
+                    4096 + ((colterm[2] + row[2] + sh.coef[2][4] * xy) >> 12),
+                ]
+            };
+            let (r8, g8, b8) = finish(rr, gg, bb, shade, p);
+            col_out[height - 1 - y] = (r8 as u32) << 16 | (g8 as u32) << 8 | b8 as u32;
+        }
+    }
+    true
+}
+
 /// One site of the picture developed: the three channels (0..=255) of the pixel at `x`, `y` (the interpolation, shading, gains, colour matrix and tone curve of `develop`).
 fn developed_site(packed: &[u8], width: usize, height: usize, p: &Params, x: usize, y: usize) -> (u8, u8, u8) {
     let stride = width / 4 * 5;
@@ -640,5 +732,33 @@ mod tests {
         assert_eq!(to_8bit(1023), 255);
         assert!(to_8bit(256) > 120 && to_8bit(256) < 135);
         assert_eq!(isqrt(144), 12);
+    }
+
+    /// The quick band developer gives exactly what the plain one does.
+    #[test]
+    fn band_developer_matches_the_plain_one() {
+        let (w, h) = (36usize, 22usize);
+        let mut seed = 12345u32;
+        let values: std::vec::Vec<u16> = (0..w * h)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 22) as u16
+            })
+            .collect();
+        let packed = pack(&values, w);
+        for bayer in [Bayer::Rggb, Bayer::Bggr, Bayer::Grbg, Bayer::Gbrg] {
+            for shading in [Shading::NONE, Shading::imx519_720p(4500)] {
+                let p = Params { bayer, black: 64, gains: Gains { red: 400, green: 256, blue: 500 }, ccm: Ccm::IMX519, tone: Tone::Imx519, shading };
+                for (x0, x1) in [(0usize, 5usize), (3, 9), (30, 36), (0, 36), (17, 18)] {
+                    let mut a = std::vec![0u32; (x1 - x0) * h];
+                    let mut b = std::vec![0u32; (x1 - x0) * h];
+                    assert!(develop_columns_turned(&packed, w, h, &p, x0, x1, &mut a));
+                    let mut plane = std::vec![0u16; band_plane_len(x1 - x0, h)];
+                    let mut rows = std::vec![[0i32; 4]; h];
+                    assert!(develop_band_turned(&packed, w, h, &p, x0, x1, &mut plane, &mut rows, &mut b));
+                    assert_eq!(a, b, "{bayer:?} band {x0}..{x1}");
+                }
+            }
+        }
     }
 }
