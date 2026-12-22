@@ -8,6 +8,6 @@ mod isp;
 mod sensor;
 
 pub use capture::{Capture, CaptureError, Frame};
-pub use isp::{auto_gains, band_plane_len, denoise, develop, develop_band_turned, develop_columns_turned, develop_quads, Ccm, Gains, Params, Shading, Tone};
+pub use isp::{auto_gains, band_plane_len, sharpen, smooth_chroma, denoise, develop, develop_band_turned, develop_columns_turned, develop_quads, Ccm, Gains, Params, Shading, Tone};
 pub use format::{Bayer, Mode, PixelFormat};
 pub use sensor::{Controls, Sensor, SensorError, SensorId, TestPattern};

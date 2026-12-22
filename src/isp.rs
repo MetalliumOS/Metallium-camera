@@ -318,6 +318,86 @@ pub fn denoise(pixels: &mut [u32], scratch: &mut [u32], width: usize, height: us
 }
 
 /// Gray-world white balance: gains that bring the average red and blue to the average green, from a sample of the frame (every third row and column, which visits all four positions of the filter).
+/// Sharpen `pixels` (`0x00RRGGBB`, `width` x `height`) in place: an unsharp mask on the brightness. The detail is the pixel's brightness less the brightness of its 3x3 neighbourhood (weights 1 2 1 / 2 4 2 / 1 2 1,
+/// a blur of about a pixel's radius); detail smaller than `core` (8-bit brightness) is left alone, so that noise is not made louder, and larger detail is cut by `core` (so there is no step at the
+/// threshold); `amount` (Q8, 256 = 1.0) times what is left goes onto all three channels, which keeps the colour. The outermost ring of pixels is not changed. `scratch` holds three rows (3 * width).
+pub fn sharpen(pixels: &mut [u32], scratch: &mut [u32], width: usize, height: usize, amount: u32, core: u32) {
+    if width < 3 || height < 3 || pixels.len() < width * height || scratch.len() < 3 * width {
+        return;
+    }
+    let luma = |p: u32| ((p >> 16 & 0xFF) * 77 + (p >> 8 & 0xFF) * 151 + (p & 0xFF) * 28) >> 8;
+    let (a, rest) = scratch.split_at_mut(width);
+    let (b, c) = rest.split_at_mut(width);
+    let mut rows: [&mut [u32]; 3] = [a, b, &mut c[..width]];
+    rows[0].copy_from_slice(&pixels[..width]);
+    rows[1].copy_from_slice(&pixels[width..2 * width]);
+    for y in 1..height - 1 {
+        rows[2].copy_from_slice(&pixels[(y + 1) * width..(y + 2) * width]);
+        for x in 1..width - 1 {
+            let (u, m, d) = (&rows[0], &rows[1], &rows[2]);
+            let blur = (luma(u[x - 1]) + 2 * luma(u[x]) + luma(u[x + 1]) + 2 * luma(m[x - 1]) + 4 * luma(m[x]) + 2 * luma(m[x + 1]) + luma(d[x - 1]) + 2 * luma(d[x]) + luma(d[x + 1])) / 16;
+            let detail = luma(m[x]) as i32 - blur as i32;
+            let mag = detail.unsigned_abs();
+            if mag <= core {
+                continue;
+            }
+            let cut = (mag - core) as i32 * if detail < 0 { -1 } else { 1 };
+            let delta = cut * amount as i32 >> 8;
+            let p = m[x];
+            let ch = |shift: u32| (((p >> shift & 0xFF) as i32 + delta).clamp(0, 255)) as u32;
+            pixels[y * width + x] = ch(16) << 16 | ch(8) << 8 | ch(0);
+        }
+        let [r0, r1, r2] = &mut rows;
+        core::mem::swap(r0, r1);
+        core::mem::swap(r1, r2);
+    }
+}
+
+/// Smooth the colour (not the brightness) of `pixels` (`0x00RRGGBB`, `width` x `height`) in place: noise in a dim picture is mostly coloured speckle, which the eye dislikes far more than grain in the
+/// brightness. Each pixel's two colour-difference values (red less brightness, blue less brightness) become the mean of those of the pixels within `radius` (a square window) whose brightness is within
+/// `gate` of its own, so colour does not run across an edge; the brightness itself is kept exactly (green is recomputed to match). Rows within `radius` of the top and bottom are left as they are.
+/// Only every `step`th pixel of the window is looked at (colour noise is smooth over a few pixels, so a wide window sampled sparsely costs a quarter at step 2). `planes` holds three planes of `width * height` values (brightness and the two differences), `3 * width * height` in all.
+pub fn smooth_chroma(pixels: &mut [u32], planes: &mut [i16], width: usize, height: usize, radius: usize, step: usize, gate: i32) {
+    let step = step.max(1);
+    let n = width * height;
+    if width < 2 * radius + 1 || height < 2 * radius + 1 || pixels.len() < n || planes.len() < 3 * n {
+        return;
+    }
+    let (yp, rest) = planes.split_at_mut(n);
+    let (rp, bp) = rest.split_at_mut(n);
+    for (i, &p) in pixels[..n].iter().enumerate() {
+        let (r, g, b) = ((p >> 16 & 0xFF) as i32, (p >> 8 & 0xFF) as i32, (p & 0xFF) as i32);
+        let y = (r * 77 + g * 151 + b * 28) >> 8;
+        yp[i] = y as i16;
+        rp[i] = (r - y) as i16;
+        bp[i] = (b - y) as i16;
+    }
+    for y in radius..height - radius {
+        for x in 0..width {
+            let (x0, x1) = (x.saturating_sub(radius), (x + radius).min(width - 1));
+            let yc = yp[y * width + x] as i32;
+            let (mut sr, mut sb, mut cnt) = (0i32, 0i32, 0i32);
+            for yy in (y - radius..=y + radius).step_by(step) {
+                let base = yy * width;
+                for xx in (x0..=x1).step_by(step) {
+                    if (yp[base + xx] as i32 - yc).abs() <= gate {
+                        sr += rp[base + xx] as i32;
+                        sb += bp[base + xx] as i32;
+                        cnt += 1;
+                    }
+                }
+            }
+            // (cnt is at least 1: the pixel itself)
+            let (dr, db) = (sr / cnt, sb / cnt);
+            let r = (yc + dr).clamp(0, 255);
+            let b = (yc + db).clamp(0, 255);
+            // the brightness stays: g from y = (77 r + 151 g + 28 b) / 256
+            let g = ((yc * 256 - 77 * r - 28 * b) / 151).clamp(0, 255);
+            pixels[y * width + x] = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+        }
+    }
+}
+
 pub fn auto_gains(packed: &[u8], width: usize, height: usize, bayer: Bayer, black: u16) -> Gains {
     let stride = width / 4 * 5;
     let mut sum = [0u64; 3];
@@ -760,5 +840,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sharpen_leaves_flat_and_noise_alone_and_steepens_edges() {
+        let (w, h) = (16usize, 8usize);
+        let mut scratch = vec![0u32; 3 * w];
+        // flat: unchanged
+        let mut flat = vec![0x00808080u32; w * h];
+        sharpen(&mut flat, &mut scratch, w, h, 512, 2);
+        assert!(flat.iter().all(|&p| p == 0x00808080));
+        // faint texture below the core: unchanged
+        let mut faint: Vec<u32> = (0..w * h).map(|i| if i % 2 == 0 { 0x00808080 } else { 0x00828282 }).collect();
+        let before = faint.clone();
+        sharpen(&mut faint, &mut scratch, w, h, 512, 8);
+        assert_eq!(faint, before);
+        // a soft edge: the dark side gets darker next to it and the bright side brighter
+        let mut edge: Vec<u32> = (0..w * h).map(|i| { let v = match i % w { 0..=6 => 60u32, 7 => 90, 8 => 170, _ => 200 }; v << 16 | v << 8 | v }).collect();
+        sharpen(&mut edge, &mut scratch, w, h, 256, 2);
+        let at = |x: usize| edge[3 * w + x] & 0xFF;
+        assert!(at(7) < 90 && at(8) > 170, "the edge is steeper: {} {}", at(7), at(8));
+        assert_eq!(at(2), 60, "flat parts stay");
+        // too small or short buffers: no panic, no change
+        sharpen(&mut [0u32; 4], &mut [0u32; 6], 2, 2, 256, 1);
+    }
+
+    #[test]
+    fn chroma_smoothing_calms_colour_noise_and_keeps_brightness_and_edges() {
+        let (w, h) = (24usize, 20usize);
+        let mut planes = vec![0i16; 3 * w * h];
+        // grey of 100 with colour speckle of constant brightness (red up and blue down, and back)
+        let mut img: Vec<u32> = (0..w * h).map(|i| if (i * 7 + i / w) % 2 == 0 { 120u32 << 16 | 100 << 8 | 78 } else { 80u32 << 16 | 100 << 8 | 122 }).collect();
+        let luma = |p: u32| (((p >> 16 & 0xFF) * 77 + (p >> 8 & 0xFF) * 151 + (p & 0xFF) * 28) >> 8) as i32;
+        let before: Vec<i32> = img.iter().map(|&p| luma(p)).collect();
+        smooth_chroma(&mut img, &mut planes, w, h, 3, 1, 20);
+        let spread = |v: &[u32]| { let r: Vec<i32> = v.iter().map(|p| (p >> 16 & 0xFF) as i32).collect(); r.iter().max().unwrap() - r.iter().min().unwrap() };
+        assert!(spread(&img[5 * w..15 * w]) < 20, "speckle is calmer: {}", spread(&img[5 * w..15 * w]));
+        for (i, &p) in img.iter().enumerate().skip(5 * w).take(10 * w) {
+            assert!((luma(p) - before[i]).abs() <= 2, "brightness kept");
+        }
+        // a hard edge of brightness: the red side does not bleed into the blue side
+        let mut edge: Vec<u32> = (0..w * h).map(|i| if i % w < 12 { 200u32 << 16 | 60 << 8 | 60 } else { 20u32 << 16 | 20 << 8 | 200 }).collect();
+        let keep = edge.clone();
+        smooth_chroma(&mut edge, &mut planes, w, h, 3, 1, 20);
+        assert_eq!(edge[10 * w + 11] >> 16 & 0xFF, keep[10 * w + 11] >> 16 & 0xFF, "no colour across the edge");
+        // too small: untouched, no panic
+        smooth_chroma(&mut [1u32; 4], &mut [0i16; 12], 2, 2, 3, 1, 20);
     }
 }
