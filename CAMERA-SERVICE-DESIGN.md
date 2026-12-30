@@ -1,10 +1,11 @@
 # Camera service: how an app gets frames
 
-**Status (2026-12-21): built, the "direct" variant.** The camera service is the driver task `camerad` itself (Metallium-fajita, `camerad.rs`): programs with `permission = camera` call its endpoint
+**Status: built, the "direct" variant.** The camera service is the driver task `camerad` itself (Metallium-fajita, `camerad.rs`): programs with `permission = camera` call its endpoint
 (`EP_CAMERA`, slot 12 of the program) and map the capture pool read-only (slot 13). One program streams at a time; the hardware comes up at the first `OPEN` and goes off at `CLOSE`.
-The kernel carries the permission as a spawn flag (`FLAG_CAMERA`, right `R_SPAWN_CAMERA`) that the session manager passes on; the SDK side is `ctx.media().camera()` (Metallium-kernel `programs/src/media.rs`).
-Frames are raw packed RAW10, 720x1280 (900 bytes a row), in three buffers of the pool; today they come from the CSID's test pattern because the sensor link does not deliver packets yet
-(see Metallium-fajita `HARDWARE-NOTES.md`, stages 3a-3f). Apps use this library's `develop_quads` (viewfinder) and `develop` (photo). Photos are kept in the user's shared media folder
+A program that declares the permission gets the camera only once the user allows it. The kernel carries the permission as a spawn flag (`FLAG_CAMERA`, right `R_SPAWN_CAMERA`) that the session manager passes on; the SDK side is `ctx.media().camera()` (Metallium-kernel `programs/src/media.rs`).
+Frames are raw packed RAW10 in three buffers of the pool: from the main rear sensor 1152x864 (builds with `FAJITA_CAMERA_SENSOR`), otherwise the CSID's test pattern at 720x1280
+(see Metallium-fajita `HARDWARE-NOTES.md`, *Camera*). Besides open, next, release and close there are ops for exposure and gain, lens focus and a 2304x1728 still.
+Apps use this library's image steps (`develop_quads` for the viewfinder, `develop` and `develop_band_turned` for photos). Photos are kept in the user's shared media folder
 (`permission = media`: `/data/media`, the same folder for Camera and Gallery). The text below is the original proposal; where it describes a separate service program, the direct variant replaced it.
 
 

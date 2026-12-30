@@ -8,9 +8,11 @@ The camera stack: everything about cameras that does not depend on a device. A `
 - **`Sensor`**: the interface a sensor driver implements (power, id, modes, exposure and gain, test pattern, start and stop).
 - **`Capture`**: the interface a receiver driver implements (CSI-2 PHY and decoder to memory).
 
-Device code lives in the device repositories: the SDM845 camera blocks in Metallium-qcom, the 6T's sensors and wiring in Metallium-fajita. Software image steps (debayer, white balance, exposure control) and the camera service protocol come next.
+It also has the software image steps on raw frames (`src/isp.rs`): developing to colour, white balance gains, colour matrices, lens shading, denoise, sharpen.
 
-Status: first version; nothing uses it yet.
+Device code lives in the device repositories: the SDM845 camera blocks and the 6T's sensors and wiring are in Metallium-fajita (`camerad.rs`), which is also the camera service; the SDK's client is in Metallium-kernel (`programs/src/media.rs`). See `CAMERA-SERVICE-DESIGN.md`.
+
+Status: first version. The Camera app (Metallium-window-service) uses the image steps; no driver implements `Sensor` or `Capture` yet.
 
 ## Licence
 
