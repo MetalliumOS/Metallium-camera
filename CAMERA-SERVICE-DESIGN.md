@@ -20,8 +20,8 @@ The request is three words `[op, argument, argument]`; the reply is `[status, a,
 | `CLOSE` | 2 | | |
 | `NEXT` | 3 | | buffer index, sequence |
 | `RELEASE` | 4 | buffer index | |
-| `SET` | 5 | exposure (lines), analogue gain code | (ignored on the test pattern) |
-| `STILL` | 6 | exposure (lines), gain code | width \| height << 32, offset in the pool \| row bytes << 32 (2304x1728) |
+| `SET` | 5 | exposure (lines), analogue gain (256 is 1x) | (ignored on the test pattern) |
+| `STILL` | 6 | exposure (lines), gain (256 is 1x) | width \| height << 32, offset in the pool \| row bytes << 32 (2304x1728) |
 | `FOCUS` | 7 | lens position 0..=2047 | |
 
 Status: 0 ok, 1 another program is streaming, 2 bad request, 3 every buffer is held, 4 hardware failure, 5 not open.
@@ -29,3 +29,8 @@ Status: 0 ok, 1 another program is streaming, 2 bad request, 3 every buffer is h
 ## Not done
 
 Video recording, the other sensors, flash, HDR. Auto-focus is the app's job (the service only moves the lens; the Camera app does contrast auto-focus).
+
+## Tuning
+
+The sensor module's numbers (black level, filter order, white balance line, colour matrices, tone curve, lens shading, exposure limits) belong to the board. Its camera service writes them
+into the pool at `TUNING_OFFSET` while it answers `OPEN`; the client reads them with `Tuning::from_bytes` (`src/tuning.rs`, which has the layout). With no block the picture is developed neutrally.

@@ -13,29 +13,6 @@ pub struct Gains {
 
 impl Gains {
     pub const UNITY: Gains = Gains { red: 256, green: 256, blue: 256 };
-
-    /// The red and blue gains (Q8, against green) of a grey surface under the lights a camera meets, 2890 K to 7900 K, from the Raspberry Pi tuning of the IMX519 (its colour temperature curve,
-    /// BSD licence): red 1.365 / blue 2.678, 1.606 / 2.100, 1.920 / 1.717, 2.239 / 1.499, 2.592 / 1.349.
-    pub const LOCUS: [(i64, i64); 5] = [(349, 686), (411, 538), (491, 440), (573, 384), (664, 345)];
-
-    /// The point on that line nearest to the red and blue gains a measurement asked for. A grey-world white balance in a dark or one-coloured scene asks for gains no light can need (red below 1, blue
-    /// near 4 were seen in the dark); keeping them on the line of real lights keeps the cast natural.
-    pub fn on_locus(red: u32, blue: u32) -> (u32, u32) {
-        let (px, py) = (red as i64, blue as i64);
-        let mut best = (i64::MAX, Self::LOCUS[0]);
-        for w in Self::LOCUS.windows(2) {
-            let ((ax, ay), (bx, by)) = (w[0], w[1]);
-            let (dx, dy) = (bx - ax, by - ay);
-            let len2 = dx * dx + dy * dy;
-            let t = (((px - ax) * dx + (py - ay) * dy) * 1024 / len2).clamp(0, 1024);
-            let (qx, qy) = (ax + dx * t / 1024, ay + dy * t / 1024);
-            let d = (px - qx) * (px - qx) + (py - qy) * (py - qy);
-            if d < best.0 {
-                best = (d, (qx, qy));
-            }
-        }
-        (best.1 .0 as u32, best.1 .1 as u32)
-    }
 }
 
 /// A colour correction matrix (Q8, rows red, green, blue of the output, columns red, green, blue of the white-balanced sensor value). Rows sum to 256 so grey stays grey.
@@ -44,60 +21,6 @@ pub struct Ccm(pub [i32; 9]);
 
 impl Ccm {
     pub const IDENTITY: Ccm = Ccm([256, 0, 0, 0, 256, 0, 0, 0, 256]);
-    /// The IMX519's matrix for about 4500 K light, from the Raspberry Pi project's tuning file for the sensor (`imx519.json`, BSD-2-Clause, libcamera): 1.363 -0.196 -0.168 / -0.253 1.522 -0.270 / -0.016 -0.532 1.547.
-    pub const IMX519: Ccm = Ccm([349, -50, -43, -65, 390, -69, -4, -136, 396]);
-
-    /// The colour matrix for light of `cct` kelvin, from the vendor's own tuning of this camera module (the Qualcomm "Chromatix" file `com.qti.tuned.semco_imx519.bin`, normal light level):
-    /// matrices at 2400, 3000, 4250 and 5450 K, blended in between and held outside.
-    pub fn for_cct(cct: u32) -> Ccm {
-        const NODES: [(u32, [i32; 9]); 4] = [
-            (2400, [406, -169, 19, -84, 284, 56, -53, -202, 511]),
-            (3000, [408, -172, 20, -55, 289, 22, -11, -138, 405]),
-            (4250, [436, -251, 71, -38, 267, 27, 23, -240, 473]),
-            (5450, [396, -116, -24, -51, 359, -52, 6, -150, 400]),
-        ];
-        if cct <= NODES[0].0 {
-            return Ccm(NODES[0].1);
-        }
-        for w in NODES.windows(2) {
-            let ((c0, m0), (c1, m1)) = (w[0], w[1]);
-            if cct <= c1 {
-                let t = ((cct - c0) * 256 / (c1 - c0)) as i32;
-                let mut out = [0i32; 9];
-                for i in 0..9 {
-                    out[i] = m0[i] + (m1[i] - m0[i]) * t / 256;
-                }
-                // (rounding must not move grey: each row sums to 256 again, the difference goes to the diagonal)
-                for r in 0..3 {
-                    out[4 * r] += 256 - (out[3 * r] + out[3 * r + 1] + out[3 * r + 2]);
-                }
-                return Ccm(out);
-            }
-        }
-        Ccm(NODES[3].1)
-    }
-
-    /// The colour temperature the white balance `gains` say the light has (the red/blue gain ratio against the grey points of the Raspberry Pi tuning of the IMX519: 2890 K at 0.51, 3550 K at 0.76,
-    /// 4500 K at 1.12, 5700 K at 1.49, 7900 K at 1.92).
-    pub fn cct_of(gains: Gains) -> u32 {
-        const CURVE: [(u32, u32); 5] = [(130, 2890), (196, 3550), (286, 4500), (382, 5700), (492, 7900)];
-        let q = gains.red * 256 / gains.blue.max(1);
-        if q <= CURVE[0].0 {
-            return CURVE[0].1;
-        }
-        for w in CURVE.windows(2) {
-            let ((q0, c0), (q1, c1)) = (w[0], w[1]);
-            if q <= q1 {
-                return c0 + (c1 - c0) * (q - q0) / (q1 - q0);
-            }
-        }
-        CURVE[4].1
-    }
-
-    /// The matrix for light with this white balance.
-    pub fn for_gains(gains: Gains) -> Ccm {
-        Ccm::for_cct(Ccm::cct_of(gains))
-    }
 }
 
 /// The tone curve from linear 10-bit light to 8 bits.
@@ -105,14 +28,13 @@ impl Ccm {
 pub enum Tone {
     /// A plain square root (a cheap gamma).
     Sqrt,
-    /// The Raspberry Pi tuning file's gamma curve for the IMX519 (`rpi.contrast`), a filmic curve with a steep toe.
-    Imx519,
+    /// A module's own curve as a table (see `Tuning::tone_table`).
+    Table(&'static [u8; 1024]),
 }
 
 /// Lens shading (vignetting) correction: a gain per colour channel that grows toward the edges of the sensor, as a polynomial in x and y (each from -1 at the sensor's edge to 1, Q12):
 /// `1 + a x^2 + b x^4 + c y^2 + d y^4 + e x^2 y^2` for red, green and blue, where the frame shows the part of the sensor up to `half_w` and `half_h` (Q12 fractions of that edge) away from the centre.
-/// The coefficients are a fit to the lens shading mesh of the camera module's own vendor tuning (the Qualcomm Chromatix file for the module, three light colours), over the area the 1280x720 mode
-/// shows (the middle of the sensor); only the fit is kept here.
+/// The coefficients come from the module's tuning (see `Tuning::shading_for`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shading {
     pub coef: [[i32; 5]; 3],
@@ -123,35 +45,8 @@ pub struct Shading {
 impl Shading {
     pub const NONE: Shading = Shading { coef: [[0; 5]; 3], half_w: 0, half_h: 0 };
 
-    /// The module's shading for the 1280x720 mode (the crop 1048..3607 x 1042..2486 of the 4656x3496 sensor, so 0.55 and 0.42 of the way to the edges), for light of `cct` kelvin: the tables
-    /// for warm (up to 3400 K), middle (3800 to 4400 K) and daylight (4800 K up) light, blended between.
-    pub fn imx519_720p(cct: u32) -> Shading {
-        const TABLES: [[[i32; 5]; 3]; 3] = [
-        [[6892, 774, 4946, -2966, 874], [5994, 1103, 4412, -2787, 1165], [6099, 887, 4719, -3984, 638]],
-        [[5958, 475, 4497, -3360, 538], [5535, 1031, 4135, -2832, 1035], [5310, 1121, 4313, -3984, 764]],
-        [[6384, 525, 4755, -3460, 473], [5443, 1243, 4020, -2584, 1166], [5204, 1383, 4032, -3211, 1000]]
-        ];
-        const NODES: [u32; 3] = [3000, 4100, 5500];
-        let (a, b, t) = if cct <= NODES[0] {
-            (0, 0, 0)
-        } else if cct <= NODES[1] {
-            (0, 1, ((cct - NODES[0]) * 256 / (NODES[1] - NODES[0])) as i32)
-        } else if cct <= NODES[2] {
-            (1, 2, ((cct - NODES[1]) * 256 / (NODES[2] - NODES[1])) as i32)
-        } else {
-            (2, 2, 0)
-        };
-        let mut coef = [[0i32; 5]; 3];
-        for c in 0..3 {
-            for k in 0..5 {
-                coef[c][k] = TABLES[a][c][k] + (TABLES[b][c][k] - TABLES[a][c][k]) * t / 256;
-            }
-        }
-        Shading { coef, half_w: 2253, half_h: 1720 }
-    }
-
     /// The three channels' gains (Q12) at a position of the frame, `fx` and `fy` in -4096..=4096 (the frame's edges).
-    fn gains(&self, fx: i32, fy: i32) -> [i32; 3] {
+    pub(crate) fn gains(&self, fx: i32, fy: i32) -> [i32; 3] {
         if self.half_w == 0 {
             return [4096; 3];
         }
@@ -176,33 +71,6 @@ pub struct Params {
     pub tone: Tone,
     pub shading: Shading,
 }
-
-/// The Raspberry Pi `rpi.contrast` gamma curve of the IMX519 as (input, output) pairs of 16 bits, made into a 1024-entry table of 8-bit values by straight-line interpolation.
-const IMX519_CURVE: [(u32, u32); 33] = [
-    (0, 0), (1024, 5040), (2048, 9338), (3072, 12356), (4096, 15312), (5120, 18051), (6144, 20790), (7168, 23193), (8192, 25744), (9216, 27942), (10240, 30035), (11264, 32005), (12288, 33975),
-    (13312, 35815), (14336, 37600), (15360, 39168), (16384, 40642), (18432, 43379), (20480, 45749), (22528, 47753), (24576, 49621), (26624, 51253), (28672, 52698), (30720, 53796),
-    (32768, 54876), (36864, 57012), (40960, 58656), (45056, 59954), (49152, 61183), (53248, 62355), (57344, 63419), (61440, 64476), (65535, 65535),
-];
-
-const fn imx519_table() -> [u8; 1024] {
-    let mut t = [0u8; 1024];
-    let mut v = 0;
-    while v < 1024 {
-        let x = (v as u32) * 64 + 32;
-        let mut k = 1;
-        while k < 32 && IMX519_CURVE[k].0 < x {
-            k += 1;
-        }
-        let (x0, y0) = IMX519_CURVE[k - 1];
-        let (x1, y1) = IMX519_CURVE[k];
-        let y = y0 + (y1 - y0) * (x - x0) / (x1 - x0);
-        t[v] = (y >> 8) as u8;
-        v += 1;
-    }
-    t
-}
-
-static IMX519_TABLE: [u8; 1024] = imx519_table();
 
 /// `v` mirrored back into `0..n` (one step over the edge reads the pixel one step inside, so the colour filter's parity holds at the borders).
 fn reflect(v: isize, n: usize) -> usize {
@@ -274,7 +142,7 @@ fn finish(r: u32, g: u32, b: u32, shade: [i32; 3], p: &Params) -> (u8, u8, u8) {
     let (r, g, b) = (fade(r), fade(g), fade(b));
     match p.tone {
         Tone::Sqrt => (to_8bit(r), to_8bit(g), to_8bit(b)),
-        Tone::Imx519 => (IMX519_TABLE[r as usize], IMX519_TABLE[g as usize], IMX519_TABLE[b as usize]),
+        Tone::Table(t) => (t[r as usize], t[g as usize], t[b as usize]),
     }
 }
 
@@ -602,6 +470,18 @@ pub fn develop_quads(packed: &[u8], width: usize, height: usize, p: &Params, ste
 
 #[cfg(test)]
 mod tests {
+    // (made-up numbers with everything on: a colour matrix, a tone table and lens shading)
+    const SOME_CCM: Ccm = Ccm([350, -50, -44, -65, 390, -69, -4, -136, 396]);
+    static SOME_TONE: [u8; 1024] = {
+        let mut t = [0u8; 1024];
+        let mut i = 0;
+        while i < 1024 {
+            t[i] = (i / 4) as u8;
+            i += 1;
+        }
+        t
+    };
+    const SOME_SHADING: Shading = Shading { coef: [[5000, 500, 4000, -3000, 700]; 3], half_w: 2048, half_h: 1536 };
     use super::*;
 
     /// Pack 10-bit values (`width` a multiple of four) the way the receiver writes them.
@@ -697,61 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn imx519_matrix_keeps_grey_grey_and_the_curve_is_monotonic() {
-        let m = Ccm::IMX519.0;
-        for row in 0..3 {
-            assert_eq!(m[3 * row] + m[3 * row + 1] + m[3 * row + 2], 256);
-        }
-        let p = Params { bayer: Bayer::Rggb, black: 0, gains: Gains::UNITY, ccm: Ccm::IMX519, tone: Tone::Imx519, shading: Shading::NONE };
-        let (r, g, b) = finish(300, 300, 300, [4096; 3], &p);
-        assert!(r == g && g == b);
-        assert_eq!(IMX519_TABLE[0], 0);
-        assert_eq!(IMX519_TABLE[1023], 255);
-        assert!(IMX519_TABLE.windows(2).all(|w| w[0] <= w[1]));
-        assert!(IMX519_TABLE[64] > 40, "the toe is steep");
-    }
-
-    #[test]
-    fn vendor_matrices_follow_the_light() {
-        for cct in [1000u32, 2400, 2700, 3000, 3600, 4250, 5000, 5450, 9000] {
-            let m = Ccm::for_cct(cct).0;
-            for row in 0..3 {
-                assert_eq!(m[3 * row] + m[3 * row + 1] + m[3 * row + 2], 256, "{cct} K row {row}");
-            }
-        }
-        assert_eq!(Ccm::for_cct(100), Ccm::for_cct(2400));
-        assert_eq!(Ccm::for_cct(8000), Ccm::for_cct(5450));
-        // tungsten light needs a lot of blue gain and little red: a low red/blue ratio is a low temperature
-        assert!(Ccm::cct_of(Gains { red: 256, green: 256, blue: 700 }) < 3200);
-        assert!(Ccm::cct_of(Gains { red: 600, green: 256, blue: 300 }) > 5500);
-    }
-
-    #[test]
-    fn shading_lifts_the_edges_not_the_middle() {
-        for cct in [2500u32, 3500, 4100, 5000, 7000] {
-            let s = Shading::imx519_720p(cct);
-            let mid = s.gains(0, 0);
-            assert_eq!(mid, [4096; 3]);
-            let corner = s.gains(4096, 4096);
-            assert!(corner.iter().all(|&g| g > 4096 * 14 / 10 && g < 4096 * 22 / 10), "{cct} K corner {corner:?}");
-            let side = s.gains(4096, 0);
-            assert!(side.iter().all(|&g| g > 4096 && g < corner[0].max(corner[1]).max(corner[2])));
-        }
-        assert_eq!(Shading::NONE.gains(4096, -4096), [4096; 3]);
-    }
-
-    #[test]
-    fn white_balance_stays_on_real_lights() {
-        // the dark-scene result that was seen: red 0.78, blue 3.8
-        let (r, b) = Gains::on_locus(200, 970);
-        assert!((349..=664).contains(&r) && (345..=686).contains(&b), "{r} {b}");
-        // a point on the line stays
-        assert_eq!(Gains::on_locus(491, 440), (491, 440));
-        // far outside is pulled to the ends
-        assert_eq!(Gains::on_locus(2000, 100), (664, 345));
-    }
-
-    #[test]
     fn denoise_smooths_flat_and_keeps_edges() {
         let (w, h) = (16usize, 8usize);
         // left half dark with noise, right half bright with noise
@@ -787,7 +612,7 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             *b = (seed >> 24) as u8;
         }
-        let p = Params { bayer: Bayer::Rggb, black: 64, gains: Gains::UNITY, ccm: Ccm::IMX519, tone: Tone::Imx519, shading: Shading::imx519_720p(4500) };
+        let p = Params { bayer: Bayer::Rggb, black: 64, gains: Gains::UNITY, ccm: SOME_CCM, tone: Tone::Table(&SOME_TONE), shading: SOME_SHADING };
         let mut whole = std::vec![0u8; w * 4 * h];
         assert!(develop(&packed, w, h, &p, &mut whole));
         // the turned picture is h wide and w high; take it in two bands
@@ -827,8 +652,8 @@ mod tests {
             .collect();
         let packed = pack(&values, w);
         for bayer in [Bayer::Rggb, Bayer::Bggr, Bayer::Grbg, Bayer::Gbrg] {
-            for shading in [Shading::NONE, Shading::imx519_720p(4500)] {
-                let p = Params { bayer, black: 64, gains: Gains { red: 400, green: 256, blue: 500 }, ccm: Ccm::IMX519, tone: Tone::Imx519, shading };
+            for shading in [Shading::NONE, SOME_SHADING] {
+                let p = Params { bayer, black: 64, gains: Gains { red: 400, green: 256, blue: 500 }, ccm: SOME_CCM, tone: Tone::Table(&SOME_TONE), shading };
                 for (x0, x1) in [(0usize, 5usize), (3, 9), (30, 36), (0, 36), (17, 18)] {
                     let mut a = std::vec![0u32; (x1 - x0) * h];
                     let mut b = std::vec![0u32; (x1 - x0) * h];
