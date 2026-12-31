@@ -10,7 +10,7 @@ The camera stack: everything about cameras that does not depend on a device. A `
 
 It also has the software image steps on raw frames (`src/isp.rs`): developing to colour, white balance gains, colour matrices, lens shading, denoise, sharpen.
 
-Device code lives in the device repositories: the SDM845 camera blocks and the 6T's sensors and wiring are in Metallium-fajita (`camerad.rs`), which is also the camera service; the SDK's client is in Metallium-kernel (`programs/src/media.rs`). See `CAMERA-SERVICE-DESIGN.md`.
+Device code lives in the device repositories: the SDM845 camera blocks and the phone's sensors and wiring are in Metallium-fajita (`camerad.rs`), which is also the camera service; the SDK's client is in Metallium-kernel (`programs/src/media.rs`). See `CAMERA-SERVICE-DESIGN.md`.
 
 Status: first version. The Camera app (Metallium-window-service) uses the image steps; no driver implements `Sensor` or `Capture` yet.
 
